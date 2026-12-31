@@ -1,13 +1,13 @@
 [package]
 name = "bigpeek"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Open huge text files instantly"
 repository = "https://github.com/IsmailALLA2/bigpeek"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 memchr = "2"
 memmap2 = "0.9"
 rayon = "1"

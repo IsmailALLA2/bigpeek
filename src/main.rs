@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bigpeek::{Change, Doc, Row, Search};
+use bigpeek::{Change, Doc, Row, Search, TAB};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui,
     ViewportCommand, pos2, text::LayoutJob, vec2,
 };
+use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Weak};
@@ -132,8 +133,32 @@ struct OpenFile {
     following: bool,
     /// Somewhere to go as soon as that part of the file is counted.
     target: Option<Target>,
-    /// The starts of the first and last selected row, in the order they were clicked.
-    selected: Option<(usize, usize)>,
+    selected: Option<Selection>,
+}
+
+/// What the person selected: from the first letter, word or line they picked to the last, in either direction.
+#[derive(Clone, Copy)]
+struct Selection {
+    first: (usize, usize),
+    last: (usize, usize),
+    /// Started on a line number, so it takes whole lines.
+    lines: bool,
+}
+
+impl Selection {
+    fn new(part: Range<usize>, lines: bool) -> Self {
+        let part = (part.start, part.end);
+        Self {
+            first: part,
+            last: part,
+            lines,
+        }
+    }
+
+    /// Empty after a simple click, which stands for the line it is on.
+    fn range(&self) -> Range<usize> {
+        self.first.0.min(self.last.0)..self.first.1.max(self.last.1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -501,10 +526,8 @@ impl OpenFile {
     fn set_only(&mut self, only: bool) {
         self.only = only;
         // Turning the filter off shows what is around the selected line, if it is on screen.
-        let selected = self
-            .selected
-            .map(|(row, _)| row)
-            .filter(|row| (self.first..=self.last).contains(row));
+        let selected = self.selected.map(|selection| self.doc.start_of_row(selection.range().start));
+        let selected = selected.filter(|row| (self.first..=self.last).contains(row));
         if self.search.is_some() && !self.following {
             self.return_to(selected.unwrap_or(self.first));
         }
@@ -635,7 +658,7 @@ impl OpenFile {
                 }
                 match target {
                     Target::Position(at) => self.show_column(at, letter, area.width() * 0.8),
-                    Target::Line(_) => self.selected = Some((at, at)),
+                    Target::Line(_) => self.selected = Some(Selection::new(self.doc.read_at(&[at])[0].range(), true)),
                 }
             } else if self.doc.indexed_in().is_some() {
                 self.target = None;
@@ -724,30 +747,91 @@ impl OpenFile {
         let text_area = Rect::from_min_max(pos2(content.left() + gutter, content.top()), content.max);
         let y = |n: usize| content.top() + (n as f32 - view.fract() as f32) * row_height;
 
+        let letters = ui.painter().with_clip_rect(text_area);
+        let skipped = (self.left / letter) as usize;
+        let columns = (text_area.width() / letter) as usize + 2;
+        let galleys: Vec<_> = shown
+            .iter()
+            .map(|row| letters.layout_job(layout(row, self.search.as_deref(), skipped, columns)))
+            .collect();
+        let text_left = text_area.left() - self.left % letter;
+        // The row under the pointer, and the place in the file: between two letters, or on one of them.
+        let place = |pointer: Pos2, on_letter: bool| {
+            let n = (view.fract() + f64::from((pointer.y - content.top()) / row_height)).max(0.0) as usize;
+            let n = n.min(shown.len() - 1);
+            let mut cursor = galleys[n].cursor_from_pos(vec2(pointer.x - text_left, 0.0));
+            if on_letter && cursor.index.0 > 0 && galleys[n].pos_from_cursor(cursor).left() > pointer.x - text_left {
+                cursor.index.0 -= 1;
+            }
+            (&shown[n], shown[n].at_column(skipped + cursor.index.0))
+        };
         if let Some(pointer) = body.interact_pointer_pos()
-            && ui.input(|i| i.pointer.primary_down())
             && !shown.is_empty()
         {
-            let n = (view.fract() + f64::from((pointer.y - content.top()) / row_height)).max(0.0) as usize;
-            let row = shown[n.min(shown.len() - 1)].start;
-            let extend = ui.input(|i| i.modifiers.shift) || !ui.input(|i| i.pointer.primary_pressed());
-            self.selected = Some(match self.selected {
-                Some((anchor, _)) if extend => (anchor, row),
-                _ => (row, row),
-            });
+            let (down, pressed, shift) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.modifiers.shift));
+            if body.triple_clicked() {
+                self.selected = Some(Selection::new(place(pointer, true).0.range(), false));
+            } else if body.double_clicked() {
+                let (row, at) = place(pointer, true);
+                self.selected = Some(Selection::new(row.word_at(at), false));
+            } else if down {
+                let extend = self.selected.filter(|_| shift || !pressed);
+                let on_number = pointer.x < text_area.left() - letter / 2.0;
+                let lines = extend.map_or(on_number, |selection| selection.lines);
+                let (row, at) = place(pointer, false);
+                let part = Selection::new(if lines { row.range() } else { at..at }, lines);
+                self.selected = Some(extend.map_or(part, |selection| Selection {
+                    last: part.last,
+                    ..selection
+                }));
+                ui.ctx().memory_mut(|m| m.stop_text_input());
+                // Dragging past an edge scrolls on, faster the further it goes.
+                let past = pointer - content.clamp(pointer);
+                if !pressed && past != egui::Vec2::ZERO {
+                    let pace = 12.0 * ui.input(|i| i.stable_dt).min(0.1);
+                    self.top = (self.top + f64::from(past.y / row_height * pace)).clamp(0.0, last_top);
+                    self.left = (self.left + past.x * pace).max(0.0);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if body.secondary_clicked()
+            && !shown.is_empty()
+            && let Some(pointer) = body.interact_pointer_pos()
+        {
+            let (_, at) = place(pointer, false);
+            if !self.selected.is_some_and(|selection| selection.range().contains(&at)) {
+                self.selected = Some(Selection::new(at..at, false));
+            }
             ui.ctx().memory_mut(|m| m.stop_text_input());
         }
-        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) && !ui.ctx().egui_wants_keyboard_input() {
+        let whole_line = self.selected.is_none_or(|selection| selection.range().is_empty());
+        let mut copy = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) && !ui.ctx().egui_wants_keyboard_input();
+        body.context_menu(|ui| {
+            let button = egui::Button::new(if whole_line { "Copy line" } else { "Copy" }).shortcut_text("Ctrl+C");
+            if ui.add(button).clicked() {
+                copy = true;
+                ui.close();
+            }
+        });
+        if copy {
             match self.copy() {
                 Ok(text) => ui.ctx().copy_text(text),
                 Err(problem) => *message = Some(problem.into()),
             }
         }
+        if body.hover_pos().is_some_and(|pointer| text_area.contains(pointer)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
 
         let current = self.match_at.zip(self.search.as_ref());
         let match_row = current.and_then(|(n, s)| s.found.lock().unwrap().at.get(n).map(|&at| doc.start_of_row(at)));
+        let selected = self.selected.map(|selection| selection.range());
+        let selected_line = selected
+            .as_ref()
+            .filter(|range| range.is_empty())
+            .map(|range| doc.start_of_row(range.start));
         let numbers = ui.painter().with_clip_rect(content);
-        let letters = ui.painter().with_clip_rect(text_area);
         numbers.rect_filled(
             Rect::from_min_max(content.min, pos2(text_area.left() - letter, content.bottom())),
             0.0,
@@ -755,7 +839,7 @@ impl OpenFile {
         );
         for (n, row) in shown.iter().enumerate() {
             let strip = Rect::from_min_size(pos2(content.left(), y(n)), vec2(content.width(), row_height));
-            if self.selected.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&row.start)) {
+            if selected_line == Some(row.start) {
                 numbers.rect_filled(strip, 0.0, RAISED);
             } else if match_row == Some(row.start) {
                 numbers.rect_filled(strip, 0.0, Color32::from_rgb(38, 44, 32));
@@ -771,10 +855,22 @@ impl OpenFile {
                     MUTED,
                 );
             }
-            let skipped = (self.left / letter) as usize;
-            let job = layout(row, self.search.as_deref(), skipped, (text_area.width() / letter) as usize + 2);
-            let galley = letters.layout_job(job);
-            letters.galley(pos2(text_area.left() - self.left % letter, y(n) + 1.5), galley, TEXT);
+            letters.galley(pos2(text_left, y(n) + 1.5), galleys[n].clone(), TEXT);
+            // Drawn over the letters, so it shows on a match too.
+            let here = row.range();
+            if let Some(range) = selected
+                .as_ref()
+                .filter(|r| !r.is_empty() && r.start <= here.end && r.end >= here.start)
+            {
+                let x = |at: usize| {
+                    let column = row.column_of(at).saturating_sub(skipped).min(galleys[n].text().chars().count());
+                    text_left + galleys[n].pos_from_cursor(egui::text::CCursor::new(column)).left()
+                };
+                // A little more where the end of the line is selected too.
+                let line_end = if range.end > here.end { letter * 0.6 } else { 0.0 };
+                let (from, to) = (x(range.start.max(here.start)), x(range.end.min(here.end)) + line_end);
+                letters.rect_filled(Rect::from_x_y_ranges(from..=to, strip.y_range()), 0.0, ICE.gamma_multiply(0.28));
+            }
         }
 
         // Scroll bar, with a mark for every match
@@ -835,34 +931,43 @@ impl OpenFile {
     }
 
     fn copy(&self) -> Result<String, &'static str> {
-        let Some((a, b)) = self.selected else {
-            return Err("Click a line first, or drag over several, then copy.");
+        let Some(selection) = self.selected else {
+            return Err("Select something first: drag over it, or double-click a word.");
         };
-        let (first, last) = (a.min(b), a.max(b));
-        if let Some(search) = self.filter() {
-            let found = search.found.lock().unwrap();
-            let rows = &found.rows[found.rows.partition_point(|&row| row < first)..found.rows.partition_point(|&row| row <= last)];
-            let mut text = String::new();
-            for row in rows {
-                text += &self.doc.read_at(&[*row])[0].text();
-                text.push('\n');
-                if text.len() > MAX_COPY {
-                    return Err(TOO_MUCH);
-                }
+        let mut range = selection.range();
+        if range.is_empty() {
+            range = self.doc.read_at(&[self.doc.start_of_row(range.start)])[0].range();
+        }
+        let bytes = self.doc.bytes();
+        let Some(search) = self.filter() else {
+            if range.len() > MAX_COPY {
+                return Err(TOO_MUCH);
             }
-            return Ok(text);
+            return Ok(String::from_utf8_lossy(&bytes[range]).into_owned());
+        };
+        // While filtering, only what is on the list, not the hidden lines in between.
+        let found = search.found.lock().unwrap();
+        let from = found.rows.partition_point(|&row| row < self.doc.start_of_row(range.start));
+        let rows = &found.rows[from..found.rows.partition_point(|&row| row < range.end).max(from)];
+        let mut text = String::new();
+        for &row in rows {
+            let here = self.doc.read_at(&[row])[0].range();
+            let (from, to) = (here.start.max(range.start), here.end.min(range.end));
+            text += &String::from_utf8_lossy(&bytes[from.min(to)..to]);
+            if range.end > here.end {
+                text.push('\n');
+            }
+            if text.len() > MAX_COPY {
+                return Err(TOO_MUCH);
+            }
         }
-        let range = first..last + self.doc.read_at(&[last])[0].bytes.len();
-        if range.len() > MAX_COPY {
-            return Err(TOO_MUCH);
-        }
-        Ok(String::from_utf8_lossy(&self.doc.bytes()[range]).into_owned())
+        Ok(text)
     }
 }
 
 /// The visible part of a row, colored. A row can hold 8,000 letters, so only what fits on screen is laid out.
 fn layout(row: &Row, search: Option<&Search>, skipped: usize, columns: usize) -> LayoutJob {
-    let text = row.text().replace('\t', "    ");
+    let text = row.text().replace('\t', &" ".repeat(TAB));
     let mut looks = colors(&text);
     if let Some(search) = search {
         for found in search.regex.find_iter(text.as_bytes()) {
@@ -988,12 +1093,14 @@ fn time(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::PointerButton;
 
     /// The window without a screen: sends input, returns the text that would be drawn.
     struct Window {
         ctx: egui::Context,
         app: App,
         copied: Option<String>,
+        drawn: Vec<(Pos2, Arc<egui::Galley>)>,
     }
 
     impl Window {
@@ -1004,6 +1111,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 app: App::default(),
                 copied: None,
+                drawn: vec![],
             };
             style(&window.ctx);
             window.app.open(file.path(), &window.ctx);
@@ -1029,16 +1137,16 @@ mod tests {
                     self.copied = Some(text);
                 }
             }
-            fn text(shape: &egui::Shape, all: &mut String) {
+            fn text(shape: &egui::Shape, all: &mut Vec<(Pos2, Arc<egui::Galley>)>) {
                 match shape {
-                    egui::Shape::Text(t) => *all += &format!("{}\n", t.galley.text()),
+                    egui::Shape::Text(t) => all.push((t.pos, t.galley.clone())),
                     egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| text(s, all)),
                     _ => {}
                 }
             }
-            let mut all = String::new();
-            output.shapes.iter().for_each(|s| text(&s.shape, &mut all));
-            all
+            self.drawn.clear();
+            output.shapes.iter().for_each(|s| text(&s.shape, &mut self.drawn));
+            self.drawn.iter().map(|(_, galley)| format!("{}\n", galley.text())).collect()
         }
 
         /// Lets the background work and any waiting search finish.
@@ -1065,18 +1173,50 @@ mod tests {
             }]);
         }
 
+        /// The middle of the left edge of some text on the screen.
+        fn find(&self, text: &str) -> Pos2 {
+            let (pos, galley, at) = self
+                .drawn
+                .iter()
+                .find_map(|(pos, g)| Some((*pos, g, g.text().find(text)?)))
+                .expect(text);
+            let column = galley.text()[..at].chars().count();
+            pos + galley.pos_from_cursor(egui::text::CCursor::new(column)).left_center().to_vec2()
+        }
+
+        fn button(&mut self, at: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) {
+            self.frame(vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ]);
+        }
+
         fn click(&mut self, at: Pos2, modifiers: Modifiers) {
-            for pressed in [true, false] {
-                self.frame(vec![
-                    Event::PointerMoved(at),
-                    Event::PointerButton {
-                        pos: at,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers,
-                    },
-                ]);
+            self.button(at, PointerButton::Primary, true, modifiers);
+            self.button(at, PointerButton::Primary, false, modifiers);
+        }
+
+        /// Selects by dragging, copies, and returns the copy.
+        fn drag(&mut self, from: Pos2, to: Pos2) -> String {
+            self.button(from, PointerButton::Primary, true, Modifiers::NONE);
+            self.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+            self.frame(vec![Event::PointerMoved(to)]);
+            self.button(to, PointerButton::Primary, false, Modifiers::NONE);
+            self.copy()
+        }
+
+        fn copy(&mut self) -> String {
+            self.frame(vec![Event::Copy]);
+            // Long enough that the next click is not a double click.
+            for _ in 0..40 {
+                self.frame(vec![]);
             }
+            self.copied.take().expect("nothing was copied")
         }
     }
 
@@ -1164,19 +1304,21 @@ mod tests {
             "{screen}"
         );
         assert!(!screen.contains("hay"), "{screen}");
-        let row = window.ctx.fonts_mut(|f| f.row_height(&FONT)) + 3.0;
-        window.click(pos2(300.0, 50.0 + 4.5 * row), Modifiers::NONE);
-        window.click(pos2(300.0, 50.0 + 5.5 * row), Modifiers::SHIFT);
-        window.frame(vec![Event::Copy]);
-        let copied = window.copied.clone().unwrap();
-        assert!(
-            copied.lines().count() == 2 && copied.lines().all(|line| line.ends_with("777 NEEDLE")),
-            "{copied}"
+        let (first, last) = (
+            window.find("NEEDLE"),
+            window.drawn.iter().filter(|(_, g)| g.text().contains("NEEDLE")).nth(2).unwrap().0,
         );
+        assert_eq!(
+            window.drag(first, last + vec2(2.0, 5.0)),
+            "NEEDLE\nrow 1777 NEEDLE\n",
+            "hidden lines were copied too"
+        );
+        window.click(window.find("row 1777"), Modifiers::NONE);
+        let copied = window.copy();
+        assert_eq!(copied, "row 1777 NEEDLE");
         window.key(Key::M, Modifiers::COMMAND);
         let screen = window.settle();
-        let line = copied.lines().next().unwrap();
-        assert!(screen.contains(line) && screen.contains("hay"), "{line} is lost in {screen}");
+        assert!(screen.contains(&copied) && screen.contains("hay"), "{copied} is lost in {screen}");
     }
 
     #[test]
@@ -1215,6 +1357,7 @@ mod tests {
             ctx: egui::Context::default(),
             app: App::default(),
             copied: None,
+            drawn: vec![],
         };
         style(&window.ctx);
         let screen = window.frame(vec![Event::PointerMoved(pos2(100.0, 200.0))]);
@@ -1232,15 +1375,82 @@ mod tests {
     }
 
     #[test]
-    fn copies_the_selected_lines() {
-        let (mut window, _file) = Window::open(&log(100));
-        let row = window.ctx.fonts_mut(|f| f.row_height(&FONT)) + 3.0;
-        window.click(pos2(300.0, 200.0), Modifiers::NONE);
-        window.click(pos2(300.0, 200.0 + 2.0 * row), Modifiers::SHIFT);
-        window.frame(vec![Event::Copy]);
-        let copied = window.copied.unwrap();
-        assert_eq!(copied.lines().count(), 3, "{copied}");
-        assert!(copied.starts_with("row ") && copied.ends_with(" hay"));
+    fn copies_exactly_what_was_dragged_over() {
+        let (mut window, _file) = Window::open("id=42 user=amina ok\n\ttab é🔑漢 end\nlast\n");
+        let (user, ok, tab, end) = (window.find("user"), window.find(" ok"), window.find("tab"), window.find(" end"));
+        assert_eq!(window.drag(user, ok), "user=amina");
+        assert_eq!(window.drag(ok, user), "user=amina", "backwards");
+        assert_eq!(window.drag(ok, tab), " ok\n\t");
+        assert_eq!(window.drag(window.find("é"), end), "é🔑漢");
+        assert_eq!(
+            window.drag(user, window.find("last") + vec2(900.0, 300.0)),
+            "user=amina ok\n\ttab é🔑漢 end\nlast"
+        );
+    }
+
+    #[test]
+    fn clicks_pick_words_and_lines() {
+        let (mut window, _file) = Window::open("{\"id\":\"a1b2-c3d4\",\"v\":0.50}\nsecond line\nthird line\n");
+        let inside = window.find("2-c3") + vec2(3.0, 0.0);
+        window.click(inside, Modifiers::NONE);
+        window.click(inside, Modifiers::NONE);
+        assert_eq!(window.copy(), "a1b2-c3d4");
+        for _ in 0..3 {
+            window.click(inside, Modifiers::NONE);
+        }
+        assert_eq!(window.copy(), "{\"id\":\"a1b2-c3d4\",\"v\":0.50}");
+        window.click(window.find("nd line"), Modifiers::NONE);
+        assert_eq!(window.copy(), "second line", "a simple click stands for its line");
+        window.click(window.find("nd line"), Modifiers::NONE);
+        window.click(window.find("ird"), Modifiers::SHIFT);
+        assert_eq!(window.copy(), "nd line\nth");
+        // On the line numbers, whole lines.
+        let number = |window: &Window, text: &str| pos2(12.0, window.find(text).y);
+        window.click(number(&window, "second"), Modifiers::NONE);
+        window.click(number(&window, "third"), Modifiers::SHIFT);
+        assert_eq!(window.copy(), "second line\nthird line");
+    }
+
+    #[test]
+    fn the_right_mouse_button_offers_to_copy() {
+        let (mut window, _file) = Window::open("one two three\nfour\n");
+        assert_eq!(window.drag(window.find("two"), window.find(" three")), "two");
+        for (at, label, expected) in [("wo", "Copy", "two"), ("our", "Copy line", "four")] {
+            let at = window.find(at);
+            window.button(at, PointerButton::Secondary, true, Modifiers::NONE);
+            window.button(at, PointerButton::Secondary, false, Modifiers::NONE);
+            for _ in 0..20 {
+                window.frame(vec![]);
+            }
+            let item = window
+                .drawn
+                .iter()
+                .rev()
+                .find(|(_, g)| g.text() == label)
+                .map(|(p, _)| *p)
+                .expect(label);
+            window.click(item + vec2(4.0, 6.0), Modifiers::NONE);
+            assert_eq!(window.copied.take().as_deref(), Some(expected));
+            for _ in 0..40 {
+                window.frame(vec![]);
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_past_the_edge_scrolls_on() {
+        let (mut window, _file) = Window::open(&log(5000));
+        window.button(window.find("row 1 "), PointerButton::Primary, true, Modifiers::NONE);
+        for _ in 0..120 {
+            window.frame(vec![Event::PointerMoved(pos2(400.0, 590.0))]);
+        }
+        window.button(pos2(400.0, 590.0), PointerButton::Primary, false, Modifiers::NONE);
+        let copied = window.copy();
+        assert!(
+            copied.starts_with("row 1 hay\nrow 2 hay\n") && copied.lines().count() > 40,
+            "{}",
+            copied.lines().count()
+        );
     }
 
     #[test]
@@ -1258,6 +1468,7 @@ mod tests {
                 layout(
                     &Row {
                         start: 0,
+                        at: 0,
                         bytes: text.as_bytes(),
                         line: None,
                     },

@@ -10,6 +10,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +18,8 @@ use std::time::{Duration, Instant};
 
 const PAGE: usize = 4096;
 const BLOCK: usize = 256 * PAGE;
+/// Columns a tab takes on screen.
+pub const TAB: usize = 4;
 /// Blocks counted before the result is shown, so a slow disk still gives steady progress.
 const BATCH: usize = 256;
 /// shortcut: remembers the first five million matches and only counts the rest; page through them if people need more.
@@ -73,6 +76,8 @@ pub enum Change {
 #[derive(Debug, PartialEq)]
 pub struct Row<'a> {
     pub start: usize,
+    /// Where `bytes` begin: at `start`, or just after it if the row was cut inside a character.
+    pub at: usize,
     pub bytes: &'a [u8],
     /// The line number, only on the row where the line starts.
     pub line: Option<u64>,
@@ -81,6 +86,59 @@ pub struct Row<'a> {
 impl Row<'_> {
     pub fn text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(self.bytes)
+    }
+
+    /// The part of the file this row shows.
+    pub fn range(&self) -> Range<usize> {
+        self.at..self.at + self.bytes.len()
+    }
+
+    /// Every letter on screen: where it is in the file, and how many columns it takes. Damaged text shows as one sign.
+    fn letters(&self) -> impl Iterator<Item = (usize, usize)> {
+        let mut at = self.at;
+        self.bytes.utf8_chunks().flat_map(move |chunk| {
+            let start = at;
+            at += chunk.valid().len() + chunk.invalid().len();
+            let damaged = (!chunk.invalid().is_empty()).then_some((start + chunk.valid().len(), 1));
+            let valid = chunk.valid().char_indices();
+            valid
+                .map(move |(i, letter)| (start + i, if letter == '\t' { TAB } else { 1 }))
+                .chain(damaged)
+        })
+    }
+
+    /// The place in the file closest to the left edge of a column.
+    pub fn at_column(&self, column: usize) -> usize {
+        let mut left = 0;
+        for (at, width) in self.letters() {
+            if left + width.div_ceil(2) > column {
+                return at;
+            }
+            left += width;
+        }
+        self.at + self.bytes.len()
+    }
+
+    /// The column where a place in the file is shown.
+    pub fn column_of(&self, at: usize) -> usize {
+        self.letters().take_while(|&(letter, _)| letter < at).map(|(_, width)| width).sum()
+    }
+
+    /// The word around a place in this row. Dots and dashes inside it belong to it, as in 10.0.0.1 or a1b2-c3d4.
+    pub fn word_at(&self, at: usize) -> Range<usize> {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80 || matches!(b, b'_' | b'-' | b'.');
+        let joint = |b: u8| matches!(b, b'-' | b'.');
+        let Some(at) = at.checked_sub(self.at).filter(|&at| at < self.bytes.len()) else {
+            return at..at;
+        };
+        let (mut from, mut to) = (at, at + 1);
+        if word(self.bytes[at]) {
+            from -= self.bytes[..at].iter().rev().take_while(|b| word(**b)).count();
+            to += self.bytes[to..].iter().take_while(|b| word(**b)).count();
+            from += self.bytes[from..at].iter().take_while(|b| joint(**b)).count();
+            to -= self.bytes[at + 1..to].iter().rev().take_while(|b| joint(**b)).count();
+        }
+        self.at + from..self.at + to
     }
 }
 
@@ -322,6 +380,7 @@ impl Doc {
         (
             Row {
                 start,
+                at: from.min(to),
                 bytes: &bytes[from.min(to)..to],
                 line,
             },
@@ -679,6 +738,38 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.text()).collect::<String>(), text);
         assert_eq!(rows.iter().filter(|r| r.line.is_some()).count(), 1);
         assert_eq!(doc.lines(), 1);
+    }
+
+    #[test]
+    fn columns_and_places_agree_whatever_is_in_the_row() {
+        let doc = doc(b"a\tb\xff\xff\xc3\xa9\xf0\x9f\x94\x91c\n".to_vec());
+        let row = &doc.read(0, 1)[0];
+        let shown = row.text().replace('\t', &" ".repeat(TAB));
+        let letters: Vec<_> = row.letters().collect();
+        assert_eq!(letters.iter().map(|l| l.1).sum::<usize>(), shown.chars().count());
+        assert_eq!(letters.iter().map(|l| l.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 7, 11]);
+        for &(at, _) in &letters {
+            assert_eq!(row.at_column(row.column_of(at)), at);
+        }
+        assert_eq!(
+            (row.at_column(2), row.at_column(3)),
+            (1, 2),
+            "the middle of a tab goes to its closest side"
+        );
+        assert_eq!((row.at_column(99), row.column_of(12)), (12, shown.chars().count()));
+    }
+
+    #[test]
+    fn a_word_is_what_people_expect() {
+        let text = r#"{"id":"a1b2-c3d4","ip":10.0.0.1} done. café_9 -- "#;
+        let doc = doc(text.into());
+        let row = &doc.read(0, 1)[0];
+        let word = |inside: &str| &text[row.word_at(text.find(inside).unwrap())];
+        assert_eq!(
+            ["b2-c", "0.0.1", "one", "fé", "{"].map(word),
+            ["a1b2-c3d4", "10.0.0.1", "done", "café_9", "{"]
+        );
+        assert_eq!(row.word_at(text.len()), text.len()..text.len());
     }
 
     #[test]

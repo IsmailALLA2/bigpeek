@@ -52,7 +52,9 @@ Then drop a file on the window, or start it with one: `bigpeek server.log`
 | `Ctrl+M` | Show only the matching lines |
 | `Ctrl+E` | Follow the end of the file |
 | `Ctrl+G` | Go to a line |
-| `Ctrl+C` | Copy the lines you selected with the mouse |
+| `Ctrl+C` | Copy what you selected, or the line you clicked |
+
+Select with the mouse like anywhere else: drag over text, double-click a word, triple-click a line, or drag over the line numbers for whole lines. A right click offers to copy.
 
 ## How it works
 

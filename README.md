@@ -32,7 +32,9 @@ The app itself uses about 105 MB of memory. The file was already in the memory o
 
 ## Get it
 
-**Windows:** download `bigpeek.exe` from the [latest release](https://github.com/IsmailALLA2/bigpeek/releases/latest) and open it. There is nothing to install. Windows may warn you that it does not know the program, because it is not signed.
+**Windows:** download `bigpeek-setup.msi` from the [latest release](https://github.com/IsmailALLA2/bigpeek/releases/latest) and open it. It installs in a few seconds, only for you, without administrator rights. Open the same file again to repair or remove it. You then have bigpeek on the desktop, in the Start menu, under "Open with", and in new terminals as `bigpeek server.log`. A newer version replaces the old one.
+
+Prefer not to install? `bigpeek.exe` from the same page runs on its own. Windows may warn you about either file, because they are not signed.
 
 **Linux and macOS:** the code compiles for both, but nobody has run it there yet. If you try, please tell me how it went. You need [Rust](https://rustup.rs):
 
